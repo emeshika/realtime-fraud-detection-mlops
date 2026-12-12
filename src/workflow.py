@@ -17,7 +17,7 @@ from src.data_pipeline import clean_data, load_config, save_splits, split_data, 
 from src.generate_data import SEED, generate, generate_batch
 from src.train import (
     TrainingOptions, configure_tracking, feature_columns, get_champion_version, promote_logged_candidate,
-    train_candidate,
+    registry_settings, train_candidate,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,7 +133,7 @@ def select_champion(trained):
     if decision == "error":
         raise RuntimeError(reason)
     client = MlflowClient()
-    settings = cfg["mlflow"]
+    settings = registry_settings(cfg)
     name = settings["registered_model_name"]
     version = get_champion_version(client, name, settings["champion_alias"])
     if version is None:

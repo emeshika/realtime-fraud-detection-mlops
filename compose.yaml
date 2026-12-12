@@ -1,0 +1,101 @@
+services:
+  mlflow:
+    build: &project-build
+      context: .
+      dockerfile: deployment/Dockerfile
+    command:
+      - python
+      - -m
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --workers
+      - "1"
+      - --backend-store-uri
+      - sqlite:////var/lib/mlflow/mlflow.db
+      - --serve-artifacts
+      - --artifacts-destination
+      - /var/lib/mlflow/artifacts
+      - --allowed-hosts
+      - "mlflow:5000,localhost:5000,127.0.0.1:5000,localhost:${MLFLOW_PORT:-5000},127.0.0.1:${MLFLOW_PORT:-5000}"
+    ports:
+      - "127.0.0.1:${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow:/var/lib/mlflow
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  api:
+    build: *project-build
+    environment:
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      MODEL_NAME: ${MODEL_NAME:-fraud-detector}
+      MODEL_ALIAS: ${MODEL_ALIAS:-champion}
+      FRAUD_THRESHOLD: ${FRAUD_THRESHOLD:-0.5}
+      MODEL_POLL_SECONDS: ${MODEL_POLL_SECONDS:-10}
+      RELOAD_TOKEN: ${RELOAD_TOKEN:-local-compose-demo}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  airflow:
+    build:
+      context: .
+      dockerfile: deployment/Dockerfile.airflow
+    command: ["standalone"]
+    environment:
+      AIRFLOW_HOME: /var/lib/airflow
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////var/lib/airflow/airflow.db
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/fraud/dags
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "2"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "${AIRFLOW_ADMIN_USER:-admin}:admin"
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://127.0.0.1:8080/execution/
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://mlflow:5000}
+      FRAUD_DATA_DIR: /opt/fraud/data/airflow
+      FRAUD_REPORT_DIR: /opt/fraud/reports
+      MODEL_NAME: ${MODEL_NAME:-fraud-detector}
+      MODEL_ALIAS: ${MODEL_ALIAS:-champion}
+      FRAUD_API_URL: ${FRAUD_API_URL:-http://api:8000}
+      RELOAD_TOKEN: ${RELOAD_TOKEN:-local-compose-demo}
+      MPLBACKEND: Agg
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    volumes:
+      - airflow:/var/lib/airflow
+      - data:/opt/fraud/data
+      - reports:/opt/fraud/reports
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/opt/fraud/deployment/airflow_healthcheck.py"]
+      interval: 15s
+      timeout: 8s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  mlflow:
+  airflow:
+  data:
+  reports:

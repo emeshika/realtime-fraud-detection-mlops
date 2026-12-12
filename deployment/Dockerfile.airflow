@@ -1,0 +1,24 @@
+FROM apache/airflow:slim-3.1.8-python3.12
+
+ENV PYTHONPATH=/opt/fraud \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+USER root
+RUN install -d -o airflow -g 0 /var/lib/airflow /opt/fraud/data /opt/fraud/reports
+USER airflow
+
+WORKDIR /opt/fraud
+COPY --chown=airflow:root requirements.txt .
+RUN pip install --no-cache-dir "apache-airflow==3.1.8" --constraint /home/airflow/constraints.txt \
+    && pip install --no-cache-dir "apache-airflow==3.1.8" -r requirements.txt \
+    && pip check
+
+COPY --chown=airflow:root api api
+COPY --chown=airflow:root config config
+COPY --chown=airflow:root dags dags
+COPY --chown=airflow:root monitoring monitoring
+COPY --chown=airflow:root src src
+COPY --chown=airflow:root tests tests
+COPY --chown=airflow:root pytest.ini .
+COPY --chown=airflow:root deployment/airflow_healthcheck.py deployment/airflow_healthcheck.py

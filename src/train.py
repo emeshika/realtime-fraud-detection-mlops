@@ -217,6 +217,15 @@ def configure_tracking(cfg):
     mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", cfg["mlflow"]["tracking_uri"]))
 
 
+def registry_settings(cfg):
+    settings = cfg["mlflow"]
+    return {
+        **settings,
+        "registered_model_name": os.environ.get("MODEL_NAME", settings["registered_model_name"]),
+        "champion_alias": os.environ.get("MODEL_ALIAS", settings["champion_alias"]),
+    }
+
+
 def train_candidate(args, cfg, processed_dir):
     """Log a fitted candidate and its metrics without changing the champion."""
     seed = cfg["data"]["random_state"]
@@ -283,7 +292,7 @@ def promote_logged_candidate(candidate, cfg, processed_dir):
     X_val, y_val = load_split(processed_dir, "val", cfg)
     with mlflow.start_run(run_id=run_id):
         decision, reason = promote_candidate(
-            client, cfg["mlflow"], candidate["model_uri"], X_val, y_val,
+            client, registry_settings(cfg), candidate["model_uri"], X_val, y_val,
             metrics.get("val_pr_auc", np.nan), metrics.get("baseline_val_pr_auc", np.nan),
             {"decision_threshold": params["decision_threshold"], "train_data_sha256": train_hash,
              "val_pr_auc": str(metrics.get("val_pr_auc", np.nan))},
