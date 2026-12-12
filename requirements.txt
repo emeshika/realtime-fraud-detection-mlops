@@ -1,18 +1,20 @@
-# Data Processing & ML
-pandas>=2.0.0
-numpy>=1.24.0
-scikit-learn>=1.4.0
+# Data processing & ML
+pandas==3.1.1
+numpy==2.5.5
+scikit-learn==1.9.1
+PyYAML==6.0.4
 
-# API for Real-Time Predictions
-fastapi>=0.100.0
-uvicorn>=0.20.0
-pydantic>=2.0.0
+# API
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
 
-# MLOps, Experiment Tracking & Monitoring
-mlflow>=2.10.0
-evidently>=0.4.0
+# MLOps: experiment tracking, model registry, drift monitoring
+mlflow==3.18.0
+cloudpickle==3.1.3
+evidently==0.7.23
 
-# Utilities
-pyyaml>=6.0.0
-requests>=2.31.0
-pytest>=8.0.0
+# Utilities & tests
+requests==2.34.2
+pytest==9.2.0
+httpx==0.29.0

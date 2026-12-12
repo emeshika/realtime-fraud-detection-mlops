@@ -1,108 +1,195 @@
+"""Train a fraud model, track it in MLflow and promote it to 'champion' only if it is better.
+
+Examples (from the repository root):
+    python src/train.py --model random_forest
+    python src/train.py --model logistic_regression
+    python src/train.py --model random_forest --n-estimators 300 --max-depth 14
+
+Every run is logged to MLflow together with the metrics of a trivial baseline
+(a model that always predicts the fraud rate). A model is registered only when it
+beats that baseline AND beats the current champion on the validation metric.
+"""
+import argparse
+import hashlib
 import os
-import yaml
-import pandas as pd
-import numpy as np
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, classification_report
-import joblib
+import warnings
+
 import mlflow
 import mlflow.sklearn
+import pandas as pd
+import yaml
+from mlflow.exceptions import MlflowException
+from mlflow.tracking import MlflowClient
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score, average_precision_score, f1_score,
+    precision_score, recall_score, roc_auc_score,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+
+# Harmless MLflow hint about integer columns in the auto-inferred model signature.
+warnings.filterwarnings("ignore", message="Hint: Inferred schema contains integer")
+
 
 def load_config(config_path="config/config.yaml"):
-    """Loads parameters and paths from the configuration file."""
     with open(config_path, "r") as file:
         return yaml.safe_load(file)
 
-def load_processed_data(processed_dir):
-    """Loads the processed train, validation, and test datasets."""
-    train_df = pd.read_csv(os.path.join(processed_dir, "train.csv"))
-    val_df = pd.read_csv(os.path.join(processed_dir, "val.csv"))
-    test_df = pd.read_csv(os.path.join(processed_dir, "test.csv"))
-    
-    print("Processed datasets loaded successfully for training.")
-    return train_df, val_df, test_df
 
-def separate_features_target(df, target_col):
-    """Splits a dataframe into features (X) and target (y)."""
-    X = df.drop(columns=[target_col])
-    y = df[target_col]
-    return X, y
+def feature_columns(cfg):
+    f = cfg["features"]
+    return f["numerical"] + f["categorical"] + f["binary"]
 
-def train_and_track_model():
-    print("Model Training & Experiment Tracking Started...")
-    
-    # Load configuration
-    cfg = load_config()
-    target_col = cfg['features']['target']
-    processed_dir = cfg['data']['processed_dir']
-    
-    # Load data
-    train_df, val_df, test_df = load_processed_data(processed_dir)
-    
-    X_train, y_train = separate_features_target(train_df, target_col)
-    X_val, y_val = separate_features_target(val_df, target_col)
-    X_test, y_test = separate_features_target(test_df, target_col)
-    
-    # Set up MLflow Experiment name
-    mlflow.set_experiment("Credit_Card_Fraud_Detection")
-    
-    # Start MLflow run to log hyperparameters and evaluation metrics
-    with mlflow.start_run():
-        print("MLflow Logging Session Initiated.")
-        
-        # Hyperparameters for Random Forest
-        n_estimators = 100
-        max_depth = 10
-        random_state = cfg['data']['random_state']
-        
-        # Log Hyperparameters to MLflow
-        mlflow.log_param("n_estimators", n_estimators)
-        mlflow.log_param("max_depth", max_depth)
-        mlflow.log_param("random_state", random_state)
-        
-        # Initialize and Train Model
-        model = RandomForestClassifier(
-            n_estimators=n_estimators, 
-            max_depth=max_depth, 
-            random_state=random_state,
-            class_weight="balanced" # Handles data imbalance since fraud cases are typically low
+
+def load_split(processed_dir, name, cfg):
+    df = pd.read_csv(os.path.join(processed_dir, f"{name}.csv"))
+    return df[feature_columns(cfg)], df[cfg["features"]["target"]]
+
+
+def build_preprocessor(cfg):
+    """Scaling + encoding. Lives INSIDE the pipeline, so it is fitted on training data only."""
+    f = cfg["features"]
+    return ColumnTransformer([
+        ("num", StandardScaler(), f["numerical"]),
+        ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), f["categorical"]),
+        ("bin", "passthrough", f["binary"]),
+    ])
+
+
+def build_classifier(args, seed):
+    if args.model == "random_forest":
+        return RandomForestClassifier(
+            n_estimators=args.n_estimators, max_depth=args.max_depth,
+            class_weight="balanced", random_state=seed, n_jobs=-1,
         )
-        model.fit(X_train, y_train)
-        print("Model training completed.")
-        
-        # Validate Model Performance
-        y_val_pred = model.predict(X_val)
-        val_acc = accuracy_score(y_val, y_val_pred)
-        val_prec = precision_score(y_val, y_val_pred)
-        val_rec = recall_score(y_val, y_val_pred)
-        val_f1 = f1_score(y_val, y_val_pred)
-        
-        print(f"Validation Metrics -> Accuracy: {val_acc:.4f} | F1-Score: {val_f1:.4f}")
-        
-        # Log Metrics to MLflow
-        mlflow.log_metric("val_accuracy", val_acc)
-        mlflow.log_metric("val_precision", val_prec)
-        mlflow.log_metric("val_recall", val_rec)
-        mlflow.log_metric("val_f1_score", val_f1)
-        
-        # Evaluate on Test Data (Final Check)
-        y_test_pred = model.predict(X_test)
-        test_f1 = f1_score(y_test, y_test_pred)
-        mlflow.log_metric("test_f1_score", test_f1)
-        
-        # Log the trained model inside MLflow artifact store
-        mlflow.sklearn.log_model(model, "fraud_model_artifact")
-        print("Model logged as an MLflow artifact.")
-        
-        # Save the model locally inside models/ folder for API use
-        os.makedirs("models", exist_ok=True)
-        model_output_path = "models/fraud_model.joblib"
-        joblib.dump(model, model_output_path)
-        print(f"Trained model exported locally to: {model_output_path}")
-        
-        print("\n--- Detailed Classification Report (Test Data) ---")
-        print(classification_report(y_test, y_test_pred))
+    if args.model == "logistic_regression":
+        return LogisticRegression(max_iter=1000, class_weight="balanced", random_state=seed)
+    raise ValueError(f"Unknown model: {args.model}")
+
+
+def evaluate(pipe, X, y, prefix, threshold):
+    proba = pipe.predict_proba(X)[:, 1]
+    pred = (proba >= threshold).astype(int)
+    return {
+        f"{prefix}_accuracy": accuracy_score(y, pred),
+        f"{prefix}_precision": precision_score(y, pred, zero_division=0),
+        f"{prefix}_recall": recall_score(y, pred, zero_division=0),
+        f"{prefix}_f1": f1_score(y, pred, zero_division=0),
+        f"{prefix}_roc_auc": roc_auc_score(y, proba),
+        f"{prefix}_pr_auc": average_precision_score(y, proba),
+    }
+
+
+def get_champion(client, model_name, alias, metric):
+    """Return (version, metric_value) of the current champion, or (None, None)."""
+    try:
+        mv = client.get_model_version_by_alias(model_name, alias)
+    except MlflowException:
+        return None, None
+    value = client.get_run(mv.run_id).data.metrics.get(metric)
+    return mv.version, value
+
+
+def decide_registration(candidate, baseline, champion, min_improvement):
+    """Pure decision rule. Returns (should_register, reason)."""
+    if candidate <= baseline:
+        return False, f"candidate ({candidate:.4f}) does not beat the baseline ({baseline:.4f})"
+    if champion is None:
+        return True, "no champion exists yet"
+    if candidate > champion + min_improvement:
+        return True, f"candidate ({candidate:.4f}) beats champion ({champion:.4f})"
+    return False, f"candidate ({candidate:.4f}) does not beat champion ({champion:.4f})"
+
+
+def file_hash(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()[:12]
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Train and (maybe) promote a fraud model.")
+    p.add_argument("--model", choices=["random_forest", "logistic_regression"],
+                   default="random_forest")
+    p.add_argument("--n-estimators", type=int, default=100)
+    p.add_argument("--max-depth", type=int, default=10)
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    cfg = load_config()
+    m = cfg["mlflow"]
+    seed = cfg["data"]["random_state"]
+    threshold = m["decision_threshold"]
+    processed_dir = cfg["data"]["processed_dir"]
+
+    X_train, y_train = load_split(processed_dir, "train", cfg)
+    X_val, y_val = load_split(processed_dir, "val", cfg)
+    X_test, y_test = load_split(processed_dir, "test", cfg)
+
+    mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", m["tracking_uri"]))
+    mlflow.set_experiment(m["experiment_name"])
+    client = MlflowClient()
+
+    with mlflow.start_run(run_name=args.model) as run:
+        params = {"model_type": args.model, "random_state": seed,
+                  "decision_threshold": threshold,
+                  "train_rows": len(X_train),
+                  "train_data_sha256": file_hash(os.path.join(processed_dir, "train.csv"))}
+        if args.model == "random_forest":
+            params.update(n_estimators=args.n_estimators, max_depth=args.max_depth)
+        mlflow.log_params(params)
+
+        # Baseline: always predicts the training fraud rate (no learning at all).
+        baseline = Pipeline([("clf", DummyClassifier(strategy="prior"))]).fit(X_train, y_train)
+        metrics = {}
+        metrics.update(evaluate(baseline, X_val, y_val, "baseline_val", threshold))
+        metrics.update(evaluate(baseline, X_test, y_test, "baseline_test", threshold))
+
+        # Candidate model: preprocessing + classifier as ONE pipeline.
+        pipe = Pipeline([("prep", build_preprocessor(cfg)),
+                         ("clf", build_classifier(args, seed))]).fit(X_train, y_train)
+        metrics.update(evaluate(pipe, X_val, y_val, "val", threshold))
+        metrics.update(evaluate(pipe, X_test, y_test, "test", threshold))
+        mlflow.log_metrics(metrics)
+
+        # Numeric columns as float64 so the saved schema accepts missing values at inference time.
+        numeric_cols = cfg["features"]["numerical"] + cfg["features"]["binary"]
+        input_example = X_train.head(3).astype({c: "float64" for c in numeric_cols})
+        model_info = mlflow.sklearn.log_model(
+            pipe, name="model", input_example=input_example,
+            serialization_format="cloudpickle",
+        )
+
+        champ_version, champ_score = get_champion(
+            client, m["registered_model_name"], m["champion_alias"], m["selection_metric"])
+        register, reason = decide_registration(
+            metrics[m["selection_metric"]], metrics["baseline_" + m["selection_metric"]],
+            champ_score, m["min_improvement"])
+
+        print(f"\n--- {args.model} ---")
+        for key in ["accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc"]:
+            print(f"{key:>10}: val={metrics['val_' + key]:.4f}  test={metrics['test_' + key]:.4f}"
+                  f"  | baseline val={metrics['baseline_val_' + key]:.4f}")
+
+        if register:
+            mv = mlflow.register_model(model_info.model_uri, m["registered_model_name"])
+            client.set_registered_model_alias(
+                m["registered_model_name"], m["champion_alias"], mv.version)
+            mlflow.set_tag("registration", f"registered_v{mv.version}_champion")
+            print(f"\nRESULT: registered as version {mv.version} and promoted to "
+                  f"'{m['champion_alias']}' ({reason}).")
+        else:
+            mlflow.set_tag("registration", "skipped")
+            print(f"\nRESULT: NOT registered - {reason}. "
+                  f"Champion stays at version {champ_version}.")
+        print(f"MLflow run id: {run.info.run_id}")
+
 
 if __name__ == "__main__":
-    train_and_track_model()
-    print("Training pipeline run completed successfully!")
+    main()
