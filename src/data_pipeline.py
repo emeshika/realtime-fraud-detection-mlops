@@ -1,125 +1,102 @@
+"""Data pipeline: load raw CSV, validate, clean, split into train/val/test.
+
+The split files keep RAW (unscaled, unencoded) feature values. All preprocessing
+(scaling, encoding) lives inside the sklearn Pipeline built in train.py, so it is
+fitted on training data only and travels together with the model.
+
+Run from the repository root:
+    python src/data_pipeline.py
+"""
 import os
-import yaml
+
 import pandas as pd
+import yaml
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-import joblib
+
 
 def load_config(config_path="config/config.yaml"):
-    """
-    Loads the YAML configuration file containing paths and hyperparameters.
-    """
     with open(config_path, "r") as file:
         return yaml.safe_load(file)
 
+
 def load_data(file_path):
-    """
-    Loads the raw credit card transaction dataset from a CSV file.
-    """
     if not os.path.exists(file_path):
-        raise FileNotFoundError(f"Raw data file not found at: {file_path}")
+        raise FileNotFoundError(
+            f"Raw data file not found at: {file_path}. "
+            "Generate it first with: python src/generate_data.py"
+        )
     df = pd.read_csv(file_path)
     print(f"Data loaded successfully. Rows: {df.shape[0]}, Columns: {df.shape[1]}")
     return df
 
-def preprocess_data(df, config, save_artifacts=True):
-    """
-    Cleans raw data and encodes categorical text variables into numbers.
-    Also saves the label encoder for real-time inference later.
-    """
-    # 1. Drop unnecessary columns that don't contribute to fraud patterns
-    if "transaction_id" in df.columns:
-        df = df.drop(columns=["transaction_id"])
-        
-    # 2. Handle missing values (Crucial fail-safe for production pipelines)
+
+def validate_data(df, config):
+    """Basic schema and value checks. Raises ValueError listing every problem found."""
+    f = config["features"]
+    required = f["numerical"] + f["categorical"] + f["binary"] + [f["target"]]
+    problems = []
+
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
+
+    for col in f["binary"] + [f["target"]]:
+        bad = ~df[col].dropna().isin([0, 1])
+        if bad.any():
+            problems.append(f"{col}: {int(bad.sum())} values are not 0/1")
+    if (df["amount"] <= 0).any():
+        problems.append("amount: contains values <= 0")
+    if not df["transaction_hour"].dropna().between(0, 23).all():
+        problems.append("transaction_hour: values outside 0-23")
+    if not df["device_trust_score"].dropna().between(0, 100).all():
+        problems.append("device_trust_score: values outside 0-100")
+    if (df["velocity_last_24h"] < 0).any():
+        problems.append("velocity_last_24h: negative values")
+
+    if problems:
+        raise ValueError("Data validation failed: " + "; ".join(problems))
+    print("Data validation passed.")
+
+
+def clean_data(df, config):
+    f = config["features"]
+    keep = f["numerical"] + f["categorical"] + f["binary"] + [f["target"]]
+    df = df[keep]
+    before = len(df)
     df = df.dropna()
-
-    # 3. Encode Categorical Features (Transforming text to numerical values)
-    # We save the encoder artifact to ensure real-time API data is mapped identical to training data.
-    le = LabelEncoder()
-    df['merchant_category'] = le.fit_transform(df['merchant_category'])
-    
-    if save_artifacts:
-        os.makedirs("models", exist_ok=True)
-        joblib.dump(le, "models/label_encoder.joblib")
-        print("Label Encoder saved successfully to 'models/' directory.")
-
+    print(f"Rows dropped because of missing values: {before - len(df)}")
     return df
 
-def split_and_scale_data(df, config):
-    """
-    Splits data into Train, Validation, and Test sets, then standardizes 
-    numerical scales to prevent data leakage and improve model performance.
-    """
-    target_col = config['features']['target']
-    X = df.drop(columns=[target_col])
-    y = df[target_col]
 
-    # Split into Train and Test sets (80% Train, 20% Test)
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, 
-        test_size=config['data']['test_size'], 
-        random_state=config['data']['random_state'],
-        stratify=y  # Maintains equal fraud ratios across subsets
+def split_data(df, config):
+    """Stratified train / validation / test split (stratified = same fraud ratio in each)."""
+    target = config["features"]["target"]
+    seed = config["data"]["random_state"]
+    train_val, test = train_test_split(
+        df, test_size=config["data"]["test_size"], random_state=seed, stratify=df[target]
     )
-
-    # Further split Train to create a Validation set (10% of remaining training data)
-    X_train, X_val, y_train, y_val = train_test_split(
-        X_train, y_train, 
-        test_size=config['data']['val_size'], 
-        random_state=config['data']['random_state'],
-        stratify=y_train
+    train, val = train_test_split(
+        train_val, test_size=config["data"]["val_size"], random_state=seed,
+        stratify=train_val[target],
     )
+    return train, val, test
 
-    # Feature Scaling: Normalize numerical features to a uniform distribution
-    scaler = StandardScaler()
-    num_cols = config['features']['numerical']
-    
-    # Fit ONLY on training data to strictly prevent data leakage
-    X_train[num_cols] = scaler.fit_transform(X_train[num_cols])
-    X_val[num_cols] = scaler.transform(X_val[num_cols])
-    X_test[num_cols] = scaler.transform(X_test[num_cols])
-    
-    # Save the scaler object for the real-time prediction API
-    joblib.dump(scaler, "models/scaler.joblib")
-    print("Standard Scaler saved successfully to 'models/' directory.")
 
-    return X_train, X_val, X_test, y_train, y_val, y_test
-
-def save_processed_data(X_train, X_val, X_test, y_train, y_val, y_test, output_dir):
-    """
-    Saves the final train, validation, and test datasets as CSV files.
-    """
+def save_splits(train, val, test, output_dir):
     os.makedirs(output_dir, exist_ok=True)
-    
-    # Recombine features and targets before saving
-    train_df = pd.concat([X_train, y_train], axis=1)
-    val_df = pd.concat([X_val, y_val], axis=1)
-    test_df = pd.concat([X_test, y_test], axis=1)
-    
-    train_df.to_csv(os.path.join(output_dir, "train.csv"), index=False)
-    val_df.to_csv(os.path.join(output_dir, "val.csv"), index=False)
-    test_df.to_csv(os.path.join(output_dir, "test.csv"), index=False)
-    
-    print(f"Processed datasets saved successfully to: {output_dir}")
-    print(f"Dataset Shapes -> Train: {train_df.shape}, Val: {val_df.shape}, Test: {test_df.shape}")
+    train.to_csv(os.path.join(output_dir, "train.csv"), index=False)
+    val.to_csv(os.path.join(output_dir, "val.csv"), index=False)
+    test.to_csv(os.path.join(output_dir, "test.csv"), index=False)
+    print(f"Processed datasets saved to: {output_dir}")
+    print(f"Dataset shapes -> Train: {train.shape}, Val: {val.shape}, Test: {test.shape}")
+
 
 if __name__ == "__main__":
-    print("Execution Started: Data Processing Pipeline")
-    
-    # Initialize configuration parameters
+    print("Execution started: data pipeline")
     cfg = load_config()
-    
-    # Step 1: Ingest Raw Data
-    raw_df = load_data(cfg['data']['raw_path'])
-    
-    # Step 2: Clean and Preprocess
-    preprocessed_df = preprocess_data(raw_df, cfg)
-    
-    # Step 3: Split and Scale features
-    X_tr, X_va, X_te, y_tr, y_va, y_te = split_and_scale_data(preprocessed_df, cfg)
-    
-    # Step 4: Export final files
-    save_processed_data(X_tr, X_va, X_te, y_tr, y_va, y_te, cfg['data']['processed_dir'])
-    
-    print("Execution Completed: Data Pipeline Finished Successfully!")
+    raw_df = load_data(cfg["data"]["raw_path"])
+    validate_data(raw_df, cfg)
+    clean_df = clean_data(raw_df, cfg)
+    train_df, val_df, test_df = split_data(clean_df, cfg)
+    save_splits(train_df, val_df, test_df, cfg["data"]["processed_dir"])
+    print("Execution completed: data pipeline finished successfully.")
