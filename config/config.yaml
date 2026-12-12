@@ -25,8 +25,6 @@ mlflow:
   experiment_name: "Credit_Card_Fraud_Detection"
   registered_model_name: "fraud-detector"
   champion_alias: "champion"
-  # Metric used to decide whether a new model replaces the current champion.
-  selection_metric: "val_pr_auc"
-  # A new model must beat the champion by at least this much.
+  # A candidate's validation PR-AUC must exceed the champion's by more than this margin.
   min_improvement: 0.0
   decision_threshold: 0.5

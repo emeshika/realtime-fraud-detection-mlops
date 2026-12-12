@@ -16,6 +16,7 @@ import warnings
 
 import mlflow
 import mlflow.sklearn
+import numpy as np
 import pandas as pd
 import yaml
 from mlflow.exceptions import MlflowException
@@ -72,43 +73,127 @@ def build_classifier(args, seed):
     raise ValueError(f"Unknown model: {args.model}")
 
 
-def evaluate(pipe, X, y, prefix, threshold):
-    proba = pipe.predict_proba(X)[:, 1]
+def evaluate(y, proba, prefix, threshold):
     pred = (proba >= threshold).astype(int)
-    return {
+    metrics = {
         f"{prefix}_accuracy": accuracy_score(y, pred),
         f"{prefix}_precision": precision_score(y, pred, zero_division=0),
         f"{prefix}_recall": recall_score(y, pred, zero_division=0),
         f"{prefix}_f1": f1_score(y, pred, zero_division=0),
-        f"{prefix}_roc_auc": roc_auc_score(y, proba),
-        f"{prefix}_pr_auc": average_precision_score(y, proba),
     }
+    if np.any(y == 1):
+        metrics[f"{prefix}_pr_auc"] = average_precision_score(y, proba)
+    if len(np.unique(y)) == 2:
+        metrics[f"{prefix}_roc_auc"] = roc_auc_score(y, proba)
+    return metrics
 
 
-def get_champion(client, model_name, alias, metric):
-    """Return (version, metric_value) of the current champion, or (None, None)."""
+def select_threshold(y, proba):
+    """Maximise F1, choosing the highest threshold among ties."""
+    y, proba = np.asarray(y), np.asarray(proba)
+    order = np.argsort(-proba)
+    scores = proba[order]
+    # Check only the end of each score group, since prediction uses >=.
+    ends = np.flatnonzero(np.r_[scores[1:] != scores[:-1], True])
+    true_positives = np.cumsum(y[order] == 1)[ends]
+    f1 = 2 * true_positives / (ends + 1 + np.count_nonzero(y == 1))
+    return float(scores[ends[np.argmax(f1)]])
+
+
+def bootstrap_test_intervals(y, proba, threshold, seed, n_resamples=1000):
+    """Compute 95% percentile intervals from paired, row-level bootstrap samples."""
+    y, proba = np.asarray(y), np.asarray(proba)
+    rng = np.random.default_rng(seed)
+    scores = {"pr_auc": [], "recall": []}
+    for _ in range(n_resamples):
+        rows = rng.integers(0, len(y), size=len(y))
+        labels, probabilities = y[rows], proba[rows]
+        fraud = labels == 1
+        if fraud.any():
+            scores["recall"].append(np.mean(probabilities[fraud] >= threshold))
+            if not fraud.all():
+                scores["pr_auc"].append(average_precision_score(labels, probabilities))
+
+    metrics = {"test_fraud_count": np.count_nonzero(y == 1)}
+    for metric, samples in scores.items():
+        metrics[f"test_{metric}_bootstrap_valid"] = len(samples)
+        if samples:
+            low, high = np.percentile(samples, [2.5, 97.5])
+            metrics[f"test_{metric}_ci_low"] = low
+            metrics[f"test_{metric}_ci_high"] = high
+    return metrics
+
+
+def get_champion_version(client, model_name, alias):
+    """Use the registered model's alias map to confirm absence."""
     try:
-        mv = client.get_model_version_by_alias(model_name, alias)
-    except MlflowException:
-        return None, None
-    value = client.get_run(mv.run_id).data.metrics.get(metric)
-    return mv.version, value
+        model = client.get_registered_model(model_name)
+    except MlflowException as exc:
+        if exc.error_code == "RESOURCE_DOES_NOT_EXIST":
+            return None
+        raise
+    version = model.aliases.get(alias)
+    return str(version) if version is not None else None
 
 
 def decide_registration(candidate, baseline, champion, min_improvement):
     """Pure decision rule. Returns (should_register, reason)."""
+    scores = [candidate, baseline] if champion is None else [candidate, baseline, champion]
+    if not np.isfinite(scores).all() or not np.isfinite(min_improvement) or min_improvement < 0:
+        return False, "invalid validation score or min_improvement"
     if candidate <= baseline:
         return False, f"candidate ({candidate:.4f}) does not beat the baseline ({baseline:.4f})"
     if champion is None:
         return True, "no champion exists yet"
     if candidate > champion + min_improvement:
         return True, f"candidate ({candidate:.4f}) beats champion ({champion:.4f})"
-    return False, f"candidate ({candidate:.4f}) does not beat champion ({champion:.4f})"
+    return False, (
+        f"candidate ({candidate:.4f}) must exceed champion ({champion:.4f}) "
+        f"plus min_improvement ({min_improvement:g})"
+    )
+
+
+def promote_candidate(client, cfg, model_uri, X_val, y_val, candidate, baseline, version_tags):
+    """Return the promotion decision and reason, logging the rescored champion when available."""
+    name, alias = cfg["registered_model_name"], cfg["champion_alias"]
+    try:
+        version = get_champion_version(client, name, alias)
+    except Exception as exc:
+        return "error", f"champion registry lookup failed: {exc}"
+
+    champion = None
+    if version is not None:
+        try:
+            pipe = mlflow.sklearn.load_model(f"models:/{name}/{version}")
+        except Exception as exc:
+            return "error", f"champion v{version} load failed: {exc}"
+        try:
+            champion = average_precision_score(y_val, pipe.predict_proba(X_val)[:, 1])
+        except Exception as exc:
+            return "error", f"champion v{version} validation scoring failed: {exc}"
+        mlflow.log_metric("champion_val_pr_auc", champion)
+        mlflow.set_tag("compared_champion_version", version)
+
+    promote, reason = decide_registration(candidate, baseline, champion, cfg["min_improvement"])
+    if not promote:
+        return "skipped", reason
+
+    try:
+        mv = mlflow.register_model(model_uri, name, tags=version_tags)
+        if get_champion_version(client, name, alias) != version:
+            return "skipped", "champion alias changed during promotion"
+    except Exception as exc:
+        return "error", f"registry preparation failed: {exc}"
+    try:
+        client.set_registered_model_alias(name, alias, mv.version)
+    except Exception as exc:
+        return "error", f"champion alias update could not be confirmed: {exc}"
+    return "promoted", f"registered v{mv.version} as {alias}: {reason}"
 
 
 def file_hash(path):
     with open(path, "rb") as fh:
-        return hashlib.sha256(fh.read()).hexdigest()[:12]
+        return hashlib.sha256(fh.read()).hexdigest()
 
 
 def parse_args():
@@ -125,7 +210,6 @@ def main():
     cfg = load_config()
     m = cfg["mlflow"]
     seed = cfg["data"]["random_state"]
-    threshold = m["decision_threshold"]
     processed_dir = cfg["data"]["processed_dir"]
 
     X_train, y_train = load_split(processed_dir, "train", cfg)
@@ -137,25 +221,31 @@ def main():
     client = MlflowClient()
 
     with mlflow.start_run(run_name=args.model) as run:
+        train_hash = file_hash(os.path.join(processed_dir, "train.csv"))
         params = {"model_type": args.model, "random_state": seed,
-                  "decision_threshold": threshold,
                   "train_rows": len(X_train),
-                  "train_data_sha256": file_hash(os.path.join(processed_dir, "train.csv"))}
+                  "train_data_sha256": train_hash}
         if args.model == "random_forest":
             params.update(n_estimators=args.n_estimators, max_depth=args.max_depth)
         mlflow.log_params(params)
 
-        # Baseline: always predicts the training fraud rate (no learning at all).
-        baseline = Pipeline([("clf", DummyClassifier(strategy="prior"))]).fit(X_train, y_train)
-        metrics = {}
-        metrics.update(evaluate(baseline, X_val, y_val, "baseline_val", threshold))
-        metrics.update(evaluate(baseline, X_test, y_test, "baseline_test", threshold))
-
         # Candidate model: preprocessing + classifier as ONE pipeline.
         pipe = Pipeline([("prep", build_preprocessor(cfg)),
                          ("clf", build_classifier(args, seed))]).fit(X_train, y_train)
-        metrics.update(evaluate(pipe, X_val, y_val, "val", threshold))
-        metrics.update(evaluate(pipe, X_test, y_test, "test", threshold))
+        val_proba = pipe.predict_proba(X_val)[:, 1]
+        threshold = select_threshold(y_val, val_proba)
+        mlflow.log_param("decision_threshold", threshold)
+
+        # Baseline always predicts the training fraud rate.
+        baseline = DummyClassifier(strategy="prior").fit(X_train, y_train)
+        metrics = evaluate(y_val, val_proba, "val", threshold)
+        metrics.update(evaluate(y_val, baseline.predict_proba(X_val)[:, 1],
+                                "baseline_val", threshold))
+        metrics.update(evaluate(y_test, baseline.predict_proba(X_test)[:, 1],
+                                "baseline_test", threshold))
+        test_proba = pipe.predict_proba(X_test)[:, 1]
+        metrics.update(evaluate(y_test, test_proba, "test", threshold))
+        metrics.update(bootstrap_test_intervals(y_test, test_proba, threshold, seed))
         mlflow.log_metrics(metrics)
 
         # Numeric columns as float64 so the saved schema accepts missing values at inference time.
@@ -166,28 +256,19 @@ def main():
             serialization_format="cloudpickle",
         )
 
-        champ_version, champ_score = get_champion(
-            client, m["registered_model_name"], m["champion_alias"], m["selection_metric"])
-        register, reason = decide_registration(
-            metrics[m["selection_metric"]], metrics["baseline_" + m["selection_metric"]],
-            champ_score, m["min_improvement"])
+        decision, reason = promote_candidate(
+            client, m, model_info.model_uri, X_val, y_val,
+            metrics.get("val_pr_auc", np.nan), metrics.get("baseline_val_pr_auc", np.nan),
+            {"decision_threshold": str(threshold), "train_data_sha256": train_hash,
+             "val_pr_auc": str(metrics.get("val_pr_auc", np.nan))},
+        )
+        mlflow.set_tags({"promotion_decision": decision, "promotion_reason": reason})
 
         print(f"\n--- {args.model} ---")
-        for key in ["accuracy", "precision", "recall", "f1", "roc_auc", "pr_auc"]:
-            print(f"{key:>10}: val={metrics['val_' + key]:.4f}  test={metrics['test_' + key]:.4f}"
-                  f"  | baseline val={metrics['baseline_val_' + key]:.4f}")
-
-        if register:
-            mv = mlflow.register_model(model_info.model_uri, m["registered_model_name"])
-            client.set_registered_model_alias(
-                m["registered_model_name"], m["champion_alias"], mv.version)
-            mlflow.set_tag("registration", f"registered_v{mv.version}_champion")
-            print(f"\nRESULT: registered as version {mv.version} and promoted to "
-                  f"'{m['champion_alias']}' ({reason}).")
-        else:
-            mlflow.set_tag("registration", "skipped")
-            print(f"\nRESULT: NOT registered - {reason}. "
-                  f"Champion stays at version {champ_version}.")
+        print(f"decision_threshold: {threshold:.6f}")
+        for key, value in metrics.items():
+            print(f"{key}: {value:.6g}")
+        print(f"\nPromotion {decision}: {reason}")
         print(f"MLflow run id: {run.info.run_id}")
 
 
