@@ -1,86 +1,103 @@
-import os
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-import pandas as pd
-import joblib
+"""Fraud detection API (FastAPI).
 
-# Initialize FastAPI App
+Serves the 'champion' model from the MLflow model registry and picks up a new
+champion automatically (no restart) by polling the registry.
+
+Run from the repository root:
+    uvicorn api.app:app --port 8000
+"""
+import logging
+import os
+from contextlib import asynccontextmanager
+
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from api.model_manager import ModelManager, make_mlflow_backend
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("api")
+
+# Settings come from environment variables (defaults match config/config.yaml).
+TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "sqlite:///mlflow.db")
+MODEL_NAME = os.environ.get("MODEL_NAME", "fraud-detector")
+MODEL_ALIAS = os.environ.get("MODEL_ALIAS", "champion")
+POLL_SECONDS = float(os.environ.get("MODEL_POLL_SECONDS", "10"))
+THRESHOLD = float(os.environ.get("FRAUD_THRESHOLD", "0.5"))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    get_version, load = make_mlflow_backend(TRACKING_URI, MODEL_NAME, MODEL_ALIAS)
+    manager = ModelManager(get_version, load, poll_seconds=POLL_SECONDS)
+    app.state.manager = manager
+    result = manager.refresh()  # try to load the champion at startup; never crash if missing
+    logger.info("Initial model load: %s", result)
+    manager.start()
+    yield
+    manager.stop()
+
+
 app = FastAPI(
-    title="Real-Time Credit Card Fraud Detection Platform",
-    description="Production-grade API to detect fraudulent credit card transactions instantly.",
-    version="1.0.0"
+    title="Credit Card Fraud Detection API",
+    description="Scores transactions with the current champion model from the MLflow registry.",
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
-# Define file paths for artifacts
-MODEL_PATH = "models/fraud_model.joblib"
-SCALER_PATH = "models/scaler.joblib"
-ENCODER_PATH = "models/label_encoder.joblib"
 
-# Global variables to hold the loaded models
-model = None
-scaler = None
-encoder = None
-
-@app.on_event("startup")
-def load_artifacts():
-    """Loads ML model, scaler, and label encoder on API startup."""
-    global model, scaler, encoder
-    if not (os.path.exists(MODEL_PATH) and os.path.exists(SCALER_PATH) and os.path.exists(ENCODER_PATH)):
-        raise RuntimeWarning("Required ML artifacts (model, scaler, or encoder) are missing in 'models/' folder. Run pipeline first.")
-    
-    model = joblib.load(MODEL_PATH)
-    scaler = joblib.load(SCALER_PATH)
-    encoder = joblib.load(ENCODER_PATH)
-    print("🚀 All ML artifacts loaded successfully. API is ready to predict!")
-
-# Define the Input Schema using Pydantic for validation
 class TransactionInput(BaseModel):
-    amount: float
-    transaction_hour: int
-    merchant_category: str
-    foreign_transaction: int
-    location_mismatch: int
-    device_trust_score: int
-    velocity_last_24h: int
-    cardholder_age: int
+    amount: float = Field(gt=0, le=1_000_000)
+    transaction_hour: int = Field(ge=0, le=23)
+    merchant_category: str = Field(min_length=1)
+    foreign_transaction: int = Field(ge=0, le=1)
+    location_mismatch: int = Field(ge=0, le=1)
+    device_trust_score: int = Field(ge=0, le=100)
+    velocity_last_24h: int = Field(ge=0)
+    cardholder_age: int = Field(ge=18, le=120)
 
-@app.get("/")
-def read_root():
-    """Health check endpoint."""
-    return {"status": "healthy", "message": "Fraud Detection API is running up and stable."}
+
+@app.get("/health")
+def health(request: Request):
+    """Liveness: the API process is up. Also reports which model version is serving."""
+    return {"status": "ok", **request.app.state.manager.status()}
+
+
+@app.get("/ready")
+def ready(request: Request):
+    """Readiness: 200 only when a model is loaded."""
+    status = request.app.state.manager.status()
+    if not status["model_loaded"]:
+        raise HTTPException(status_code=503, detail="No model loaded yet.")
+    return status
+
 
 @app.post("/predict")
-def predict_fraud(transaction: TransactionInput):
-    """
-    Accepts real-time transaction data, preprocesses it using saved components,
-    and returns a fraud prediction.
-    """
+def predict(transaction: TransactionInput, request: Request):
+    loaded = request.app.state.manager.current  # read once: stays consistent during a swap
+    if loaded is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No model loaded yet. Train and register a champion model first.",
+        )
+    row = pd.DataFrame([transaction.model_dump()])
     try:
-        # 1. Convert input JSON data to a Pandas DataFrame row
-        input_data = pd.DataFrame([transaction.dict()])
-        
-        # 2. Categorical Encoding (Map merchant_category using trained Label Encoder)
-        # Fallback mechanism if a totally new category arrives in real-time production
-        try:
-            input_data['merchant_category'] = encoder.transform(input_data['merchant_category'])
-        except ValueError:
-            # Assign a default unseen category encoding if brand new data shows up
-            input_data['merchant_category'] = 0 
-        
-        # 3. Scale Numerical Features (Same mapping rules as Training phase)
-        numerical_cols = ["amount", "transaction_hour", "device_trust_score", "velocity_last_24h", "cardholder_age"]
-        input_data[numerical_cols] = scaler.transform(input_data[numerical_cols])
-        
-        # 4. Model Prediction
-        prediction = model.predict(input_data)[0]
-        probability = model.predict_proba(input_data)[0][1] # Probability score of being fraud
-        
-        # 5. Formulate API JSON Response Output
-        return {
-            "is_fraud": int(prediction),
-            "fraud_probability": round(float(probability), 4),
-            "verdict": "CRITICAL: Fraudulent Transaction Detected!" if prediction == 1 else "Safe Transaction Approved."
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Inference Engine Failed: {str(e)}")
+        probability = float(loaded.model.predict_proba(row)[0][1])
+    except Exception:
+        logger.exception("Prediction failed")
+        raise HTTPException(status_code=500, detail="Prediction failed.")
+    return {
+        "is_fraud": int(probability >= THRESHOLD),
+        "fraud_probability": round(probability, 4),
+        "threshold": THRESHOLD,
+        "model_version": loaded.version,
+    }
+
+
+@app.post("/reload")
+def reload_model(request: Request):
+    """Check the registry now instead of waiting for the next poll."""
+    manager = request.app.state.manager
+    result = manager.refresh()
+    return {"result": result, **manager.status()}
