@@ -1,6 +1,6 @@
 import threading
 
-from api.model_manager import ModelManager
+from api.model_manager import ModelManager, ModelMetadata
 
 
 class FakeRegistry:
@@ -20,7 +20,7 @@ class FakeRegistry:
         self.load_calls.append(version)
         if version in self.broken:
             raise RuntimeError("corrupt artifact")
-        return f"model-v{version}"
+        return f"model-v{version}", ModelMetadata(threshold=float(version) / 200)
 
 
 def make(registry):
@@ -92,7 +92,8 @@ def test_readers_never_see_an_empty_model_during_swaps():
     def reader():
         while not stop.is_set():
             cur = m.current
-            if cur is None or cur.model != f"model-v{cur.version}":
+            if (cur is None or cur.model != f"model-v{cur.version}"
+                    or cur.metadata.threshold != float(cur.version) / 200):
                 problems.append(cur)
 
     threads = [threading.Thread(target=reader) for _ in range(4)]

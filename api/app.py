@@ -9,6 +9,7 @@ Run from the repository root:
 import logging
 import os
 from contextlib import asynccontextmanager
+from secrets import compare_digest
 
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
@@ -29,7 +30,7 @@ THRESHOLD = float(os.environ.get("FRAUD_THRESHOLD", "0.5"))
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    get_version, load = make_mlflow_backend(TRACKING_URI, MODEL_NAME, MODEL_ALIAS)
+    get_version, load = make_mlflow_backend(TRACKING_URI, MODEL_NAME, MODEL_ALIAS, THRESHOLD)
     manager = ModelManager(get_version, load, poll_seconds=POLL_SECONDS)
     app.state.manager = manager
     result = manager.refresh()  # try to load the champion at startup; never crash if missing
@@ -61,7 +62,9 @@ class TransactionInput(BaseModel):
 @app.get("/health")
 def health(request: Request):
     """Liveness: the API process is up. Also reports which model version is serving."""
-    return {"status": "ok", **request.app.state.manager.status()}
+    status = request.app.state.manager.status()
+    status["model_name"] = status["model_name"] or MODEL_NAME
+    return {"status": "ok", **status}
 
 
 @app.get("/ready")
@@ -88,16 +91,29 @@ def predict(transaction: TransactionInput, request: Request):
         logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail="Prediction failed.")
     return {
-        "is_fraud": int(probability >= THRESHOLD),
+        "is_fraud": int(probability >= loaded.metadata.threshold),
         "fraud_probability": round(probability, 4),
-        "threshold": THRESHOLD,
+        "threshold": loaded.metadata.threshold,
+        "model_name": loaded.metadata.model_name,
         "model_version": loaded.version,
     }
+
+
+@app.get("/model-info")
+def model_info(request: Request):
+    loaded = request.app.state.manager.current
+    if loaded is None:
+        raise HTTPException(status_code=503, detail="No model loaded yet.")
+    return loaded.info()
 
 
 @app.post("/reload")
 def reload_model(request: Request):
     """Check the registry now instead of waiting for the next poll."""
+    token = os.environ.get("RELOAD_TOKEN")
+    supplied = request.headers.get("X-Reload-Token", "")
+    if token and not compare_digest(supplied.encode(), token.encode()):
+        raise HTTPException(status_code=401, detail="Invalid reload token.")
     manager = request.app.state.manager
     result = manager.refresh()
     return {"result": result, **manager.status()}
