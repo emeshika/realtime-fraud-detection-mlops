@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import os
 import warnings
+from dataclasses import dataclass
 
 import mlflow
 import mlflow.sklearn
@@ -196,47 +197,50 @@ def file_hash(path):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
+@dataclass(frozen=True)
+class TrainingOptions:
+    model: str
+    n_estimators: int = 100
+    max_depth: int = 10
+
+
 def parse_args():
     p = argparse.ArgumentParser(description="Train and (maybe) promote a fraud model.")
     p.add_argument("--model", choices=["random_forest", "logistic_regression"],
                    default="random_forest")
-    p.add_argument("--n-estimators", type=int, default=100)
-    p.add_argument("--max-depth", type=int, default=10)
+    p.add_argument("--n-estimators", type=int, default=TrainingOptions.n_estimators)
+    p.add_argument("--max-depth", type=int, default=TrainingOptions.max_depth)
     return p.parse_args()
 
 
-def main():
-    args = parse_args()
-    cfg = load_config()
-    m = cfg["mlflow"]
-    seed = cfg["data"]["random_state"]
-    processed_dir = cfg["data"]["processed_dir"]
+def configure_tracking(cfg):
+    mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", cfg["mlflow"]["tracking_uri"]))
 
+
+def train_candidate(args, cfg, processed_dir):
+    """Log a fitted candidate and its metrics without changing the champion."""
+    seed = cfg["data"]["random_state"]
     X_train, y_train = load_split(processed_dir, "train", cfg)
     X_val, y_val = load_split(processed_dir, "val", cfg)
     X_test, y_test = load_split(processed_dir, "test", cfg)
 
-    mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI", m["tracking_uri"]))
-    mlflow.set_experiment(m["experiment_name"])
-    client = MlflowClient()
-
+    configure_tracking(cfg)
+    mlflow.set_experiment(cfg["mlflow"]["experiment_name"])
     with mlflow.start_run(run_name=args.model) as run:
         train_hash = file_hash(os.path.join(processed_dir, "train.csv"))
         params = {"model_type": args.model, "random_state": seed,
-                  "train_rows": len(X_train),
-                  "train_data_sha256": train_hash}
+                  "train_rows": len(X_train), "train_data_sha256": train_hash}
+        params["validation_data_sha256"] = file_hash(os.path.join(processed_dir, "val.csv"))
         if args.model == "random_forest":
             params.update(n_estimators=args.n_estimators, max_depth=args.max_depth)
         mlflow.log_params(params)
 
-        # Candidate model: preprocessing + classifier as ONE pipeline.
         pipe = Pipeline([("prep", build_preprocessor(cfg)),
                          ("clf", build_classifier(args, seed))]).fit(X_train, y_train)
         val_proba = pipe.predict_proba(X_val)[:, 1]
         threshold = select_threshold(y_val, val_proba)
         mlflow.log_param("decision_threshold", threshold)
 
-        # Baseline always predicts the training fraud rate.
         baseline = DummyClassifier(strategy="prior").fit(X_train, y_train)
         metrics = evaluate(y_val, val_proba, "val", threshold)
         metrics.update(evaluate(y_val, baseline.predict_proba(X_val)[:, 1],
@@ -248,7 +252,6 @@ def main():
         metrics.update(bootstrap_test_intervals(y_test, test_proba, threshold, seed))
         mlflow.log_metrics(metrics)
 
-        # Numeric columns as float64 so the saved schema accepts missing values at inference time.
         numeric_cols = cfg["features"]["numerical"] + cfg["features"]["binary"]
         input_example = X_train.head(3).astype({c: "float64" for c in numeric_cols})
         model_info = mlflow.sklearn.log_model(
@@ -256,20 +259,46 @@ def main():
             serialization_format="cloudpickle",
         )
 
+    print(f"\n--- {args.model} ---")
+    print(f"decision_threshold: {threshold:.6f}")
+    for key, value in metrics.items():
+        print(f"{key}: {value:.6g}")
+    print(f"MLflow run id: {run.info.run_id}")
+    return {"run_id": run.info.run_id, "model_uri": model_info.model_uri,
+            "val_pr_auc": float(metrics.get("val_pr_auc", -1))}
+
+
+def promote_logged_candidate(candidate, cfg, processed_dir):
+    """Apply the registry gate to a candidate from a completed training run."""
+    configure_tracking(cfg)
+    client = MlflowClient()
+    run_id = candidate["run_id"]
+    run = client.get_run(run_id)
+    metrics, params = run.data.metrics, run.data.params
+    train_hash = file_hash(os.path.join(processed_dir, "train.csv"))
+    validation_hash = file_hash(os.path.join(processed_dir, "val.csv"))
+    if (train_hash != params["train_data_sha256"] or
+            validation_hash != params["validation_data_sha256"]):
+        raise ValueError("Training or validation split changed after candidate training")
+    X_val, y_val = load_split(processed_dir, "val", cfg)
+    with mlflow.start_run(run_id=run_id):
         decision, reason = promote_candidate(
-            client, m, model_info.model_uri, X_val, y_val,
+            client, cfg["mlflow"], candidate["model_uri"], X_val, y_val,
             metrics.get("val_pr_auc", np.nan), metrics.get("baseline_val_pr_auc", np.nan),
-            {"decision_threshold": str(threshold), "train_data_sha256": train_hash,
+            {"decision_threshold": params["decision_threshold"], "train_data_sha256": train_hash,
              "val_pr_auc": str(metrics.get("val_pr_auc", np.nan))},
         )
         mlflow.set_tags({"promotion_decision": decision, "promotion_reason": reason})
+    print(f"\nPromotion {decision}: {reason}")
+    return decision, reason
 
-        print(f"\n--- {args.model} ---")
-        print(f"decision_threshold: {threshold:.6f}")
-        for key, value in metrics.items():
-            print(f"{key}: {value:.6g}")
-        print(f"\nPromotion {decision}: {reason}")
-        print(f"MLflow run id: {run.info.run_id}")
+
+def main():
+    args = parse_args()
+    cfg = load_config()
+    processed_dir = cfg["data"]["processed_dir"]
+    candidate = train_candidate(args, cfg, processed_dir)
+    promote_logged_candidate(candidate, cfg, processed_dir)
 
 
 if __name__ == "__main__":

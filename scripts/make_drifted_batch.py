@@ -2,20 +2,7 @@
 import argparse
 from pathlib import Path
 
-import numpy as np
-
-from src.generate_data import N_ROWS, SEED, fraud_probability, generate
-
-
-def generate_batch(seed, *, inject_drift=False, n_rows=N_ROWS):
-    batch = generate(n_rows=n_rows, seed=seed)
-    if inject_drift:
-        rng = np.random.default_rng(seed)
-        batch["amount"] = (batch["amount"] * 8).round(2)
-        replace = rng.random(len(batch)) < 0.85
-        batch.loc[replace, "merchant_category"] = "electronics"
-        batch["is_fraud"] = rng.binomial(1, fraud_probability(batch, rng))
-    return batch
+from src.generate_data import SEED, generate_batch
 
 
 def main():

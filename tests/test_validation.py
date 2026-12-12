@@ -3,8 +3,7 @@ from dataclasses import asdict
 import pytest
 
 from monitoring.validation import run_drift_check
-from scripts.make_drifted_batch import generate_batch
-from src.generate_data import generate
+from src.generate_data import generate, generate_batch
 
 
 @pytest.mark.parametrize("inject_drift", [False, True])

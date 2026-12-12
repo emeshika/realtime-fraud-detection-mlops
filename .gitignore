@@ -63,3 +63,6 @@ mlflow.db-shm
 mlartifacts/
 logs/
 reports/
+
+# Airflow batch, pool, and split files
+data/airflow/

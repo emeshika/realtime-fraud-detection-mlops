@@ -64,6 +64,17 @@ def generate(n_rows: int = N_ROWS, seed: int = SEED) -> pd.DataFrame:
     return df
 
 
+def generate_batch(seed, *, inject_drift=False, n_rows=N_ROWS):
+    batch = generate(n_rows=n_rows, seed=seed)
+    if inject_drift:
+        rng = np.random.default_rng(seed)
+        batch["amount"] = (batch["amount"] * 8).round(2)
+        replace = rng.random(len(batch)) < 0.85
+        batch.loc[replace, "merchant_category"] = "electronics"
+        batch["is_fraud"] = rng.binomial(1, fraud_probability(batch, rng))
+    return batch
+
+
 if __name__ == "__main__":
     data = generate()
     os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
