@@ -28,3 +28,9 @@ mlflow:
   # A candidate's validation PR-AUC must exceed the champion's by more than this margin.
   min_improvement: 0.0
   decision_threshold: 0.5
+
+monitoring:
+  max_numeric_drift: 0.15
+  max_categorical_drift: 0.15
+  max_duplicate_ratio: 0.01
+  report_dir: "reports"

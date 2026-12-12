@@ -1,20 +1,27 @@
-# Data processing & ML
-pandas==3.1.1
-numpy==2.5.5
-scikit-learn==1.9.1
-PyYAML==6.0.4
-
-# API
-fastapi==0.165.0
-uvicorn==0.55.0
-pydantic==2.14.4
-
-# MLOps: experiment tracking, model registry, drift monitoring
+# Shared training and serving stack
+numpy==1.26.4
+pandas==2.1.4
+scikit-learn==1.7.2
+scipy==1.16.3
+pyarrow==23.0.1
+PyYAML==6.0.3
 mlflow==3.18.0
 cloudpickle==3.1.3
-evidently==0.7.23
 
-# Utilities & tests
-requests==2.34.2
-pytest==9.2.0
-httpx==0.29.0
+# API
+fastapi==0.117.1
+uvicorn==0.41.0
+pydantic==2.12.5
+
+# Drift checks and HTML reports
+deepchecks==0.19.1
+category-encoders==2.8.1
+plotly==5.24.1
+contourpy==1.3.2
+# Deepchecks imports pkg_resources.
+setuptools==80.9.0
+
+# Client and tests
+requests==2.32.5
+pytest==9.0.2
+httpx==0.28.1

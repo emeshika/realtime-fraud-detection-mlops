@@ -4,6 +4,7 @@ ENV/
 env/
 .env
 .venv
+.venv-*/
 pip-log.txt
 pip-delete-this-directory.txt
 
@@ -55,3 +56,10 @@ _Macintosh
 Thumbs.db
 ehthumbs.db
 Desktop.ini
+
+# Local service state and reports
+mlflow.db-wal
+mlflow.db-shm
+mlartifacts/
+logs/
+reports/
