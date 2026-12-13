@@ -1,0 +1,48 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+      - name: Generate synthetic data and splits
+        run: |
+          python -m src.generate_data
+          python -m src.data_pipeline
+      - name: Run the test suite
+        env:
+          MPLBACKEND: Agg
+        run: python -m pytest -q
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate Compose configuration
+        run: docker compose --env-file .env.example config --quiet
+      - name: Build service images
+        run: docker compose build
+      - name: Test the DAG in the Airflow image
+        run: docker compose run --rm --no-deps airflow bash -c "python -m pytest -q tests/test_dag.py"
+      - name: Check service health
+        run: docker compose up -d --wait --wait-timeout 240
+      - name: Stop the stack
+        if: always()
+        run: docker compose down
