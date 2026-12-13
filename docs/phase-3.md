@@ -9,10 +9,11 @@ writes a Deepchecks HTML report under `reports/`.
 
 Create a separate Python 3.12 environment if you already have one from Phase 2.
 Use the same pinned requirements for training and serving, and train fresh
-models for the new environment.
+models for the new environment. Use the full Python executable path if
+Python 3.12 is installed outside PATH.
 
 ```powershell
-py -3.12 -m venv .venv-drift
+python -m venv .venv-drift
 $python = ".\.venv-drift\Scripts\python.exe"
 & $python -m pip install -r requirements.txt
 & $python -m src.generate_data
