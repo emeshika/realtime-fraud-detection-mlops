@@ -18,6 +18,7 @@ COPY --chown=airflow:root api api
 COPY --chown=airflow:root config config
 COPY --chown=airflow:root dags dags
 COPY --chown=airflow:root monitoring monitoring
+COPY --chown=airflow:root scripts scripts
 COPY --chown=airflow:root src src
 COPY --chown=airflow:root tests tests
 COPY --chown=airflow:root pytest.ini .
