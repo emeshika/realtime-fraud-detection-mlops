@@ -144,6 +144,7 @@ Use the sample below in Swagger under **POST /predict → Try it out**.
 
 ### B. Docker Compose
 
+Stop the local MLflow and FastAPI servers before using the same ports.
 Start Docker Desktop in Linux container mode. Open a fresh terminal in the
 clone folder so it uses Compose's local demo defaults.
 

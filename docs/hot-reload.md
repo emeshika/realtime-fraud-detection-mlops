@@ -1,6 +1,7 @@
 # Measure a champion reload
 
-Start MLflow and the FastAPI service with the same registry. You need at
+Follow the [local setup](../README.md#a-local-python-312) to create the
+Python environment and run both services with the same registry. You need at
 least two ready versions of the registered model. With a fresh local
 registry and the shared requirements installed, run the generator, data
 pipeline, and both trainers in order.
@@ -8,7 +9,7 @@ pipeline, and both trainers in order.
 ```powershell
 $env:MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
 $env:PYTHONIOENCODING = "utf-8"
-$python = ".\.venv-drift\Scripts\python.exe"
+$python = ".\.venv-demo\Scripts\python.exe"
 & $python -m src.generate_data
 & $python -m src.data_pipeline
 & $python -m src.train --model random_forest
@@ -21,7 +22,7 @@ Use the same interpreter and registry URL that were used to train the models.
 
 ```powershell
 $env:MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
-$python = ".\.venv-drift\Scripts\python.exe"
+$python = ".\.venv-demo\Scripts\python.exe"
 .\scripts\demo_hot_reload.ps1 -Python $python -ApiProcessId $apiProcessId
 ```
 
